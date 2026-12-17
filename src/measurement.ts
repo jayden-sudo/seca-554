@@ -167,7 +167,8 @@ export async function exportPdf(s: Session, m: MeasurementRef): Promise<{ file: 
   const put = await apiJson<Record<string, unknown>>(s, `/api/analytics/v1/measurement/${id}/pdf/exportByIds`, {
     method: "PUT",
     body: JSON.stringify({
-      pdfTemplates: "SingleView",
+      // "Single measurement and info texts" in the web app; plain "Single measurement" is "SingleView"
+      pdfTemplates: "SingleViewWithExplanation",
       chartTemplateId: CHART_TEMPLATE_ID,
       isChartTemplateGlobal: true,
       locale: "En",

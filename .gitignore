@@ -5,3 +5,6 @@ out/
 .DS_Store
 /offlineDocs
 .session
+
+# SpecStory 本機會話記錄（原始對話，不得提交）
+.specstory/
