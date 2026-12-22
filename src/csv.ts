@@ -19,7 +19,7 @@ async function exportCsvViaApi(s: Session): Promise<string | null> {
   if (/json/i.test(res.headers.get("content-type") ?? "")) {
     const j = (await res.json()) as { errorCode?: string };
     if (j.errorCode === "NothingToExport") return null;
-    throw new Error(`CSV export failed: ${JSON.stringify(j)}`);
+    throw new Error(`CSV export failed: errorCode ${j.errorCode ?? "none"}`);
   }
   const file = resolve(dir, `seca-${new Date().toISOString().replace(/[:.]/g, "-")}.csv`);
   await writeFile(file, Buffer.from(await res.arrayBuffer()));

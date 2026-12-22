@@ -1,7 +1,7 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { csvRowForPatient } from "./csv.js";
 import { HttpError } from "./errors.js";
-import { exportPdf, findMeasurement, linkMeasurement, listSummaries } from "./measurement.js";
+import { exportPdf, findMeasurement, linkMeasurement, listSummaries, measurementResults } from "./measurement.js";
 import { createPatient, type NewPatient } from "./patient.js";
 import type { Session } from "./session.js";
 
@@ -25,6 +25,16 @@ async function readJson(req: IncomingMessage): Promise<Record<string, unknown>> 
   throw new HttpError(400, "body must be a JSON object");
 }
 
+/** Optional waist circumference in the link body: absent → undefined; anything but an integer 30–200 → 400 (the message never repeats the value). */
+function waistOf(body: Record<string, unknown>): number | undefined {
+  if (!("waistCircumference" in body)) return undefined;
+  const w = body.waistCircumference;
+  if (typeof w !== "number" || !Number.isInteger(w) || w < 30 || w > 200) {
+    throw new HttpError(400, "waistCircumference must be an integer from 30 to 200");
+  }
+  return w;
+}
+
 export function createApiServer(s: Session): Server {
   async function route(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? "/", "http://localhost");
@@ -39,11 +49,19 @@ export function createApiServer(s: Session): Server {
       case "GET /measurements":
         return json(res, 200, await listSummaries(s));
       case "POST /measurements/:id/link": {
-        const { externalPatientId } = await readJson(req);
+        const body = await readJson(req);
+        const { externalPatientId } = body;
         if (typeof externalPatientId !== "string" || !externalPatientId) throw new HttpError(400, "externalPatientId is required");
-        const m = await linkMeasurement(s, externalPatientId, parts[1]);
-        return json(res, 200, { measurementId: parts[1], externalPatientId: m.patient.externalPatientId });
+        const waist = waistOf(body);
+        const m = await linkMeasurement(s, externalPatientId, parts[1], waist);
+        return json(res, 200, {
+          measurementId: parts[1],
+          externalPatientId: m.patient.externalPatientId,
+          ...(waist === undefined ? {} : { waistApplied: m.waistApplied === true }),
+        });
       }
+      case "GET /measurements/:id/results":
+        return json(res, 200, await measurementResults(s, parts[1]!));
       case "GET /patients/:id/csv":
         return json(res, 200, await csvRowForPatient(s, parts[1]!));
       case "GET /measurements/:id/pdf": {

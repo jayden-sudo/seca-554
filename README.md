@@ -51,7 +51,7 @@ The quickest way is the prebuilt image [`jayden4sudo/seca-554`](https://hub.dock
    curl localhost:3000/measurements
    ```
 
-Update with `docker pull jayden4sudo/seca-554:latest`, then `docker rm -f seca` and run step 2 again (the `seca-data` volume keeps the login session). Pin a version such as `jayden4sudo/seca-554:0.1.1` for reproducible deployments.
+Update with `docker pull jayden4sudo/seca-554:latest`, then `docker rm -f seca` and run step 2 again (the `seca-data` volume keeps the login session). Pin a version such as `jayden4sudo/seca-554:0.1.3` for reproducible deployments.
 
 You are also free to build the image from source instead, see [Build and publish](#build-and-publish).
 
@@ -75,14 +75,15 @@ Mount a volume on `/data`, otherwise every restart logs in again. Credentials ar
 
 ## HTTP API
 
-Errors are `{"error": "..."}` with the status shown. Upstream failures are 502, upstream rate limits 503.
+Errors are `{"error": "..."}` with the status shown. Upstream failures are 502 (the message names the upstream status, never its reply body), upstream rate limits 503.
 
 | Method and path | Description |
 |---|---|
 | `POST /patients` | Body: `{externalPatientId, firstName, lastName, birthDate, gender, ethnicity}`, all required. `birthDate` is `YYYY-MM-DD`, `gender` is `Male` or `Female`, `ethnicity` is one of `AfroAmerican`, `Asian`, `Caucasian`, `Hispanic`, `Japanese`, `Other`. `externalPatientId` (the IDP) is globally unique and may contain only letters, digits and `-`. Returns 201 with `{patientId, externalPatientId, age, height}`. 400 for invalid input, 409 if the IDP exists. |
 | `GET /measurements` | The newest 30 measurements: `[{measurementId, measurementDate, externalPatientId}]`. `measurementDate` is unix seconds. `externalPatientId` is `null` until the measurement is linked. |
-| `POST /measurements/{measurementId}/link` | Body: `{externalPatientId}`. Links the measurement to that patient. 200 (also when it is already linked to that patient, with no change). **409 if it belongs to a different patient: it is never re-assigned.** 404 for an unknown measurement or patient. |
+| `POST /measurements/{measurementId}/link` | Body: `{externalPatientId, waistCircumference?}`. Links the measurement to that patient. 200 (also when it is already linked to that patient, with no change). **409 if it belongs to a different patient: it is never re-assigned.** 404 for an unknown measurement or patient. Optional `waistCircumference` is an integer in cm, 30–200 (anything else, including `null`, is 400); it is written to the measurement in the same step so secacloud can work out visceral fat (VAT), and it replaces any waist already stored there. The waist is best effort: the reply then carries `waistApplied`, and only `true` means it was written; the link itself still succeeds when it is `false`. |
 | `GET /patients/{externalPatientId}/csv` | The patient's newest row of the CSV export as one JSON object (176 columns, empty cells are `null`, other values stay strings). 404 if there is none. |
+| `GET /measurements/{measurementId}/results` | The calculated results secacloud's own results page shows, as `{measurementId, biaCalculations}`: about 40 indicators, each `{value, unit, trend, change, normValues}`, passed through unchanged. `normValues` are the reference ranges (for example `vat`: Normal / Increased / High, in L), which differ between people, so read them per measurement. 409 if the measurement is not linked; 404 if it is unknown or secacloud does not return exactly one entry for it. Always over HTTP, also in `ui` mode. |
 | `GET /measurements/{measurementId}/pdf` | The single-measurement report as `application/pdf` (also saved to `SECA_OUT_PDF_DIR`). 409 if the measurement is not linked yet. |
 
 `measurementId` is the id from `GET /measurements`; the service finds older measurements by paging, so it is not limited to the newest 30.
@@ -129,7 +130,7 @@ docker run -d --name seca --env-file .env -v seca-data:/data -p 127.0.0.1:3000:3
 
 ```sh
 docker login                                   # once; use a Docker Hub access token
-VERSION=0.1.1                                  # keep in step with "version" in package.json
+VERSION=0.1.3                                  # keep in step with "version" in package.json
 docker buildx build --platform linux/amd64,linux/arm64 \
   -t jayden4sudo/seca-554:latest \
   -t jayden4sudo/seca-554:$VERSION \
@@ -158,6 +159,7 @@ Notes:
 ```sh
 npm install
 npm run typecheck
+npm test                  # node:test against a fake secacloud (global fetch replaced); never touches a real tenant
 npm run dev -- serve      # loads .env; needs a local Chrome (puppeteer downloads one on install)
 ```
 

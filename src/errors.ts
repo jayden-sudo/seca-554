@@ -7,3 +7,17 @@ export class HttpError extends Error {
     super(message);
   }
 }
+
+/**
+ * A non-2xx reply from secacloud. The message names only the method, path and status, never the reply body
+ * (it can carry health data). The HTTP server turns it into a 502.
+ */
+export class UpstreamError extends Error {
+  constructor(
+    readonly upstreamStatus: number,
+    method: string,
+    path: string,
+  ) {
+    super(`${method} ${path} -> ${upstreamStatus}`);
+  }
+}

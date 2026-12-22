@@ -11,13 +11,14 @@ Implemented from the design spec `offlineDocs/1.md` (Traditional Chinese, with t
 ```
 npm install
 npm run typecheck
+npm test                   # node:test + tsx, fake secacloud via a replaced global fetch (test/fake.ts)
 npm run build              # tsc -> dist/
 npm run dev -- <command>   # tsx, loads .env
 npm run dev -- serve       # HTTP API on SECA_BIND:SECA_PORT (default 127.0.0.1:3000)
 docker build -t seca .     # verified; see README for the run command
 ```
 
-CLI commands: `create-patient`, `link <idp> [measurementId]`, `export-csv`, `export-pdf`, `link-and-export <idp> [measurementId]`, `keepalive [seconds]`, `serve`. The CLI's `measurementId` is the public id (upstream `originalMeasurementId`). Mode: `--api` (default, direct HTTP) or `--ui` (simulated clicks), or `SECA_MODE=api|ui`. Only `link` and `export-csv` have a UI implementation; in `--ui` mode the other commands use HTTP. `create-patient` and `link` change real data and can't be undone from here, and the IDP must be globally unique. Test patients: `CLAUDE-TEST-0001`, `CLAUDE-TEST-0002`. **The tenant is in live use by other people and also holds ~12 old unlinked measurements, so `link` without a measurement id picks the first unlinked one among the newest 30, which may be an old one. Check `listMeasurements` first and pass an explicit measurement id.** There are no tests.
+CLI commands: `create-patient`, `link <idp> [measurementId]`, `export-csv`, `export-pdf`, `link-and-export <idp> [measurementId]`, `keepalive [seconds]`, `serve`. The CLI's `measurementId` is the public id (upstream `originalMeasurementId`). Mode: `--api` (default, direct HTTP) or `--ui` (simulated clicks), or `SECA_MODE=api|ui`. Only `link` and `export-csv` have a UI implementation; in `--ui` mode the other commands use HTTP. `create-patient` and `link` change real data and can't be undone from here, and the IDP must be globally unique. Test patients: `CLAUDE-TEST-0001` to `CLAUDE-TEST-0004`. **The tenant is in live use by other people and also holds ~12 old unlinked measurements, so `link` without a measurement id picks the first unlinked one among the newest 30, which may be an old one. Check `listMeasurements` first and pass an explicit measurement id.** Tests (`test/`) never touch the real tenant; anything live needs the owner's consent.
 
 ## Layout (`src/`, flat)
 
@@ -33,10 +34,13 @@ One process: logs in once, `keepAlive` every 60s, all operations over HTTP. Ever
 
 - `POST /patients` JSON `{externalPatientId, firstName, lastName, birthDate: "YYYY-MM-DD", gender, ethnicity}`, all required. 201 with the upstream `{patientId, externalPatientId, age, height}`; 400 invalid; 409 IDP exists (checked first, since duplicate handling upstream was never observed).
 - `GET /measurements` → `[{measurementId, measurementDate (unix seconds), externalPatientId}]`, newest 30. `measurementId` is the upstream `originalMeasurementId`. Every other route takes this public id and resolves it to the upstream `id` by paging history (`take=100` plus `nextItemId`/`nextSortValue`).
-- `POST /measurements/{measurementId}/link` JSON `{externalPatientId}`. 200 also when already linked to that patient (no-op); **409 if it belongs to a different patient** (never re-assigns); 404 unknown measurement or patient; 501 in ui mode.
+- `POST /measurements/{measurementId}/link` JSON `{externalPatientId, waistCircumference?}`. 200 also when already linked to that patient (no-op); **409 if it belongs to a different patient** (never re-assigns; ownership is checked again on a fresh GET of additional-data right before writing); 404 unknown measurement or patient; 501 in ui mode.
+  - `waistCircumference`: integer cm 30–200, else 400 (`null` too; the message never repeats the value). Written in the same POST as the patientId, replacing any stored waist. **The link is required, the waist is best effort**: the reply carries `waistApplied`, only `true` counts. If the combined POST gets an upstream 4xx (not 401/404/429), it links with the old body, then tries the waist alone; still refused → `waistApplied: false`. A waist that reads back different → `false`. Only a link that did not take is a 502. Without a waist the POST body is byte for byte what it always was. Already linked to the same patient with the same waist → no POST.
+  - `measurementsAffected` other than `Current` is logged (status words only), not an error.
+- `GET /measurements/{measurementId}/results` → `{measurementId, biaCalculations}` from `GET /api/analytics/v1/measurement/patient/{patientId}/surrounding/{originalMeasurementId}?take=25` (what secacloud's results page uses). Exactly one entry must match the originalMeasurementId, else 404 (never falls back to another entry); 409 unlinked. Carries `normValues` reference ranges per indicator (e.g. `vat`: Normal/Warning/Danger, labels Normal/Increased/High, in L); they vary between people. Always HTTP.
 - `GET /patients/{idp}/csv` → the patient's newest CSV row as a JSON object (176 columns, empty → null, other values stay strings); 404 if none. It exports the whole CSV each call. Right after a link the row can lag by a few seconds.
 - `GET /measurements/{measurementId}/pdf` → `application/pdf`; 409 if the measurement isn't linked; also saved to `SECA_OUT_PDF_DIR`.
-- Errors are `{"error": "..."}`; upstream failures are 502.
+- Errors are `{"error": "..."}`; upstream failures are 502. Upstream reply bodies are never put into errors or logs (`UpstreamError` carries the status only): they can contain health data.
 
 ## Verified behavior (differs from or extends the spec)
 

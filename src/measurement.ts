@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { api, apiJson } from "./api.js";
-import { HttpError } from "./errors.js";
+import { HttpError, UpstreamError } from "./errors.js";
 import { findPatient } from "./patient.js";
 import type { Session } from "./session.js";
 
@@ -71,31 +71,55 @@ interface AdditionalData {
   patientId: string;
   pal: { value: number | null; workActivityLevel: unknown; leisureActivityLevel: unknown };
   comment: string;
+  /** Seen: "Calculated". Not a precondition for writing; only logged. */
+  status?: string;
 }
+
+/** A linked measurement; `waistApplied` is set only when a waist circumference was asked for. */
+export type LinkResult = MeasurementRef & { waistApplied?: boolean };
 
 /**
  * Link a measurement to the patient with this IDP. Mode "api" (default) uses HTTP, mode "ui" simulates clicks.
  * With `measurementId` (the public id, i.e. the upstream `originalMeasurementId`) it links exactly that measurement
  * (use this when several people measure at the same time), and refuses (409) one that already belongs to a different
  * patient. Without it, it links the newest unlinked one among the latest 30. "ui" mode only supports the latter.
+ *
+ * `waistCm` (integer cm, checked by the caller) is best effort: the link must happen, the waist may not. A waist
+ * that could not be written gives `waistApplied: false`, never an error. It replaces any waist already stored on
+ * that measurement in secacloud.
  */
-export async function linkMeasurement(s: Session, idp: string, measurementId?: string): Promise<MeasurementRef> {
+export async function linkMeasurement(s: Session, idp: string, measurementId?: string, waistCm?: number): Promise<LinkResult> {
   if (s.cfg.mode === "ui") {
     if (measurementId) throw new HttpError(501, "ui mode can only link the newest unlinked measurement; use api mode to link a specific one");
+    if (waistCm !== undefined) throw new HttpError(501, "ui mode cannot write a waist circumference; use api mode");
     return linkViaUi(s, idp);
   }
-  return linkViaApi(s, idp, measurementId);
+  return linkViaApi(s, idp, measurementId, waistCm);
 }
 
-/** HTTP flow, captured from the app: find the patient, read the measurement's current data, POST it back with the new patientId. */
-async function linkViaApi(s: Session, idp: string, measurementId?: string): Promise<MeasurementRef> {
+/** The waist in cm stored on a measurement, or undefined when there is none or its unit is not cm. */
+const waistOf = (cur: AdditionalData): number | undefined => {
+  const w = cur.measurements.waistCircumference;
+  return w && typeof w.value === "number" && w.unit.toLowerCase() === "cm" ? w.value : undefined;
+};
+
+/** How additional-data shows a measurement that belongs to nobody (not yet seen live, so accept all three). */
+const unlinked = (patientId: string | null | undefined) => !patientId || patientId === ZERO_GUID;
+
+/** A refused combined write falls back to "link first, then the waist alone". 401/429 are handled by api(); 404 means the measurement is gone. */
+const refused = (e: unknown) =>
+  e instanceof UpstreamError && e.upstreamStatus >= 400 && e.upstreamStatus < 500 && ![401, 404, 429].includes(e.upstreamStatus);
+
+/**
+ * HTTP flow, captured from the app: read the measurement's current data, POST it back with the new patientId.
+ * Every field except the waist is copied from the fresh GET; without a waist the body is exactly what it always was.
+ */
+async function linkViaApi(s: Session, idp: string, measurementId?: string, waistCm?: number): Promise<LinkResult> {
   const patient = await findPatient(s, idp);
   let target: Measurement | undefined;
   if (measurementId) {
     target = await findMeasurement(s, measurementId);
-    const ref = { id: target.id, patient: { id: patient.id, externalPatientId: idp } };
-    if (target.patient.id === patient.id) return ref; // already linked to this patient: nothing to do
-    if (target.patient.id !== ZERO_GUID) {
+    if (target.patient.id !== ZERO_GUID && target.patient.id !== patient.id) {
       throw new HttpError(409, `measurement already belongs to ${target.patient.externalPatientId}; not re-assigning`);
     }
   } else {
@@ -103,28 +127,79 @@ async function linkViaApi(s: Session, idp: string, measurementId?: string): Prom
   }
   if (!target) throw new HttpError(404, "No unlinked measurement found");
   const id = target.id;
-
+  const ref: LinkResult = { id, patient: { id: patient.id, externalPatientId: idp } };
   const path = `/api/analytics/v1/measurement/additional-data/${id}`;
-  const cur = await apiJson<AdditionalData>(s, path);
-  const { height, waistCircumference, weight } = cur.measurements;
-  await api(s, path, {
-    method: "POST",
-    body: JSON.stringify({
-      patientId: patient.id,
-      measurements: {
-        // Unverified for a never-linked measurement: the app sent the patient's reference height there.
-        height: height?.value != null ? height : patient.height,
-        waistCircumference: waistCircumference?.value != null ? waistCircumference : null,
-        weight,
-      },
-      pal: { value: cur.pal.value, workActivityLevel: cur.pal.workActivityLevel, leisureActivityLevel: cur.pal.leisureActivityLevel },
-      comment: cur.comment ?? "",
-    }),
-  });
+
+  /* The list can be stale (staff may reassign in between): check ownership again on the data we are about to write. */
+  const fresh = async () => {
+    const cur = await apiJson<AdditionalData>(s, path);
+    if (!unlinked(cur.patientId) && cur.patientId !== patient.id) {
+      throw new HttpError(409, "measurement already belongs to another patient; not re-assigning");
+    }
+    return cur;
+  };
+  const post = async (cur: AdditionalData, waist?: number) => {
+    const { height, waistCircumference, weight } = cur.measurements;
+    const res = await api(s, path, {
+      method: "POST",
+      body: JSON.stringify({
+        patientId: patient.id,
+        measurements: {
+          // Unverified for a never-linked measurement: the app sent the patient's reference height there.
+          height: height?.value != null ? height : patient.height,
+          waistCircumference: waist !== undefined ? { value: waist, unit: "Cm" } : waistCircumference?.value != null ? waistCircumference : null,
+          weight,
+        },
+        pal: { value: cur.pal.value, workActivityLevel: cur.pal.workActivityLevel, leisureActivityLevel: cur.pal.leisureActivityLevel },
+        comment: cur.comment ?? "",
+      }),
+    });
+    // Only "Current" has been seen; other values are logged, not treated as errors (they are status words, not health data).
+    const affected = ((await res.json().catch(() => ({}))) as { measurementsAffected?: unknown }).measurementsAffected;
+    if (affected !== "Current") console.error(`link: measurementsAffected=${String(affected).slice(0, 40)} status=${String(cur.status).slice(0, 40)}`);
+  };
+
+  let cur = await fresh();
+  if (cur.patientId === patient.id && (waistCm === undefined || waistOf(cur) === waistCm)) {
+    return waistCm === undefined ? ref : { ...ref, waistApplied: true }; // nothing to write
+  }
+
+  let waistRefused = false;
+  try {
+    await post(cur, waistCm);
+  } catch (e) {
+    if (waistCm === undefined || !refused(e)) throw e;
+    // The combined write was refused: link with the usual body, then try the waist on its own.
+    await post(cur);
+    cur = await fresh();
+    try {
+      await post(cur, waistCm);
+    } catch {
+      waistRefused = true; // the link stands; the waist is best effort
+    }
+  }
 
   const after = await apiJson<AdditionalData>(s, path);
   if (after.patientId !== patient.id) throw new Error(`Link to ${idp} was not applied to measurement ${id}`);
-  return { id, patient: { id: patient.id, externalPatientId: idp } };
+  return waistCm === undefined ? ref : { ...ref, waistApplied: !waistRefused && waistOf(after) === waistCm };
+}
+
+/**
+ * The calculated results secacloud's own results page shows (values, trends and reference ranges, `normValues`,
+ * for about 40 indicators), passed through unchanged. Always over HTTP, also in ui mode. Nothing is written to disk.
+ * 404: no such measurement, or not exactly one entry for it in the reply. 409: not linked to a patient yet.
+ */
+export async function measurementResults(s: Session, measurementId: string): Promise<{ measurementId: string; biaCalculations: unknown }> {
+  const m = await findMeasurement(s, measurementId);
+  if (m.patient.id === ZERO_GUID) throw new HttpError(409, "measurement is not linked to a patient; it has no results yet");
+  const r = await apiJson<{ measurements?: { originalMeasurementId?: string; biaCalculations?: unknown }[] }>(
+    s,
+    `/api/analytics/v1/measurement/patient/${m.patient.id}/surrounding/${m.originalMeasurementId}?take=25`,
+  );
+  // Exact match only: never fall back to the first or the middle entry, they belong to other measurements.
+  const hits = (r.measurements ?? []).filter((x) => x.originalMeasurementId === measurementId);
+  if (hits.length !== 1) throw new HttpError(404, `no results for measurement ${measurementId}`);
+  return { measurementId, biaCalculations: hits[0]?.biaCalculations ?? null };
 }
 
 /** UI flow: link the newest unlinked measurement via simulated clicks. */
@@ -180,7 +255,7 @@ export async function exportPdf(s: Session, m: MeasurementRef): Promise<{ file: 
     }),
   });
   const exportId = (put.pdfExportId ?? (put.measurementPdfStatus as any)?.pdfExportId) as string | undefined;
-  if (!exportId) throw new Error(`exportByIds returned no pdfExportId: ${JSON.stringify(put)}`);
+  if (!exportId) throw new Error(`exportByIds returned no pdfExportId (keys: ${Object.keys(put).join(",")})`);
 
   for (let i = 0; i < 60; i++) {
     const st = await apiJson<{ measurementPdfStatus: { status: string } }>(
