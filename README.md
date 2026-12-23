@@ -21,7 +21,7 @@ The secacloud web app has no official API. This project uses the same HTTP calls
 
 ## Quick start (Docker Hub)
 
-The quickest way is the prebuilt image [`jayden4sudo/seca-554`](https://hub.docker.com/r/jayden4sudo/seca-554) (`linux/amd64` and `linux/arm64`): `docker run` pulls it for you, so there is nothing to compile. All you need is Docker and a secacloud account with the `analytics125` service.
+The quickest way is the prebuilt image [`jayden4sudo/seca-554`](https://hub.docker.com/r/jayden4sudo/seca-554) (`linux/amd64`; versions up to 0.1.1 were also built for `linux/arm64`): `docker run` pulls it for you, so there is nothing to compile. All you need is Docker and a secacloud account with the `analytics125` service.
 
 1. Create a `.env` file (copy `.env.example`) with your own values:
 
@@ -51,7 +51,7 @@ The quickest way is the prebuilt image [`jayden4sudo/seca-554`](https://hub.dock
    curl localhost:3000/measurements
    ```
 
-Update with `docker pull jayden4sudo/seca-554:latest`, then `docker rm -f seca` and run step 2 again (the `seca-data` volume keeps the login session). Pin a version such as `jayden4sudo/seca-554:0.1.3` for reproducible deployments.
+Update with `docker pull jayden4sudo/seca-554:latest`, then `docker rm -f seca` and run step 2 again (the `seca-data` volume keeps the login session). Pin a version such as `jayden4sudo/seca-554:0.1.4` for deployments: `latest` moves with every release.
 
 You are also free to build the image from source instead, see [Build and publish](#build-and-publish).
 
@@ -81,7 +81,7 @@ Errors are `{"error": "..."}` with the status shown. Upstream failures are 502 (
 |---|---|
 | `POST /patients` | Body: `{externalPatientId, firstName, lastName, birthDate, gender, ethnicity}`, all required. `birthDate` is `YYYY-MM-DD`, `gender` is `Male` or `Female`, `ethnicity` is one of `AfroAmerican`, `Asian`, `Caucasian`, `Hispanic`, `Japanese`, `Other`. `externalPatientId` (the IDP) is globally unique and may contain only letters, digits and `-`. Returns 201 with `{patientId, externalPatientId, age, height}`. 400 for invalid input, 409 if the IDP exists. |
 | `GET /measurements` | The newest 30 measurements: `[{measurementId, measurementDate, externalPatientId}]`. `measurementDate` is unix seconds. `externalPatientId` is `null` until the measurement is linked. |
-| `POST /measurements/{measurementId}/link` | Body: `{externalPatientId, waistCircumference?}`. Links the measurement to that patient. 200 (also when it is already linked to that patient, with no change). **409 if it belongs to a different patient: it is never re-assigned.** 404 for an unknown measurement or patient. Optional `waistCircumference` is an integer in cm, 30–200 (anything else, including `null`, is 400); it is written to the measurement in the same step so secacloud can work out visceral fat (VAT), and it replaces any waist already stored there. The waist is best effort: the reply then carries `waistApplied`, and only `true` means it was written; the link itself still succeeds when it is `false`. |
+| `POST /measurements/{measurementId}/link` | Body: `{externalPatientId}`. Links the measurement to that patient and replies `{measurementId, externalPatientId}`. 200 (also when it is already linked to that patient, with no change). **409 if it belongs to a different patient: it is never re-assigned.** Ownership is checked again on the measurement's current data right before writing, also when the list already shows that patient (since 0.1.3; 0.1.2 replied 200 there without reading): another patient there is 409, and a failure to read it is 502. 404 for an unknown measurement or patient. It never writes a waist circumference: a waist entered on the seca device is kept unchanged, and secacloud uses it for visceral fat (VAT). A `waistCircumference` field in the body is ignored (since 0.1.4; 0.1.3 wrote it). |
 | `GET /patients/{externalPatientId}/csv` | The patient's newest row of the CSV export as one JSON object (176 columns, empty cells are `null`, other values stay strings). 404 if there is none. |
 | `GET /measurements/{measurementId}/results` | The calculated results secacloud's own results page shows, as `{measurementId, biaCalculations}`: about 40 indicators, each `{value, unit, trend, change, normValues}`, passed through unchanged. `normValues` are the reference ranges (for example `vat`: Normal / Increased / High, in L), which differ between people, so read them per measurement. 409 if the measurement is not linked; 404 if it is unknown or secacloud does not return exactly one entry for it. Always over HTTP, also in `ui` mode. |
 | `GET /measurements/{measurementId}/pdf` | The single-measurement report as `application/pdf` (also saved to `SECA_OUT_PDF_DIR`). 409 if the measurement is not linked yet. |
@@ -126,12 +126,12 @@ docker build -t seca .
 docker run -d --name seca --env-file .env -v seca-data:/data -p 127.0.0.1:3000:3000 seca
 ```
 
-**Publish to Docker Hub** (both architectures, one multi-platform tag):
+**Publish to Docker Hub** (`linux/amd64`, the server's architecture; since 0.1.2 only amd64 is published):
 
 ```sh
 docker login                                   # once; use a Docker Hub access token
-VERSION=0.1.3                                  # keep in step with "version" in package.json
-docker buildx build --platform linux/amd64,linux/arm64 \
+VERSION=0.1.4                                  # keep in step with "version" in package.json
+docker buildx build --platform linux/amd64 \
   -t jayden4sudo/seca-554:latest \
   -t jayden4sudo/seca-554:$VERSION \
   --push .
@@ -140,7 +140,7 @@ docker buildx build --platform linux/amd64,linux/arm64 \
 Verify what was published, then run it as a user would:
 
 ```sh
-docker buildx imagetools inspect jayden4sudo/seca-554:latest      # lists linux/amd64 and linux/arm64
+docker buildx imagetools inspect jayden4sudo/seca-554:latest      # lists linux/amd64
 docker run -d --name seca-check --env-file .env -v seca-check:/data -p 127.0.0.1:3001:3000 jayden4sudo/seca-554:latest
 curl localhost:3001/measurements
 docker rm -f seca-check && docker volume rm seca-check
@@ -148,7 +148,7 @@ docker rm -f seca-check && docker volume rm seca-check
 
 Notes:
 
-- Build only `--platform linux/amd64,linux/arm64`. The official `ghcr.io/puppeteer/puppeteer` image is amd64-only, which is why this image is built from `node:24-slim`.
+- Add `,linux/arm64` to `--platform` only if an arm64 host needs it (it runs under emulation and is slow). The official `ghcr.io/puppeteer/puppeteer` image is amd64-only, which is why this image is built from `node:24-slim`.
 - If `buildx` reports that the driver does not support multi-platform builds, run `docker buildx create --use` once (or enable the containerd image store in Docker Desktop).
 - Building the non-native architecture runs under emulation and takes a few minutes. `--push` sends the images straight to the registry; they are not kept in the local image list.
 - Never `COPY` or bake `.env` into the image. `.dockerignore` excludes it.

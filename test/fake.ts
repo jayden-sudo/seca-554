@@ -50,6 +50,10 @@ export function tenant(o: {
   patientId?: string | null;
   height?: number | null;
   waist?: number | null;
+  /** Unit string of the stored waist, as the device wrote it (default "Cm"). */
+  waistUnit?: string;
+  /** Answer to a GET of additional-data instead of the state (e.g. an upstream error). */
+  onGet?: () => Response;
   comment?: string | null;
   /** Answer to the n-th POST (0-based); default: apply it and say Current. */
   onPost?: (body: any, n: number, apply: () => void) => Response;
@@ -60,7 +64,7 @@ export function tenant(o: {
     measurementId: "m-1",
     measurements: {
       height: { value: o.height ?? null, unit: "Cm" },
-      waistCircumference: { value: o.waist ?? null, unit: "Cm" },
+      waistCircumference: { value: o.waist ?? null, unit: o.waistUnit ?? "Cm" },
       weight: { value: 70.5, unit: "Kg" },
     },
     patientId: o.patientId === undefined ? ZERO : o.patientId,
@@ -80,6 +84,7 @@ export function tenant(o: {
         nextItemId: null,
       });
     if (c.path === "/api/analytics/v1/measurement/additional-data/m-1") {
+      if (c.method === "GET" && o.onGet) return o.onGet();
       if (c.method === "GET") return reply(200, posts && o.afterGet ? o.afterGet(structuredClone(state)) : state);
       const apply = () => {
         state.patientId = c.body.patientId;

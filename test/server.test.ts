@@ -32,43 +32,73 @@ afterEach(() => {
 const link = (body: unknown) =>
   fetch(`${base}/measurements/o-1/link`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
 
+/** What the link POST sends without any waist in the request, for comparison. */
+async function bodyWithoutWaist(): Promise<string | undefined> {
+  route = tenant({}).handler;
+  await link({ externalPatientId: "H-A" });
+  const raw = up?.calls.find((c) => c.method === "POST")?.raw;
+  up && (up.calls.length = 0);
+  return raw;
+}
+
 for (const [label, value] of [
-  ["null", null],
+  ["82", 82],
   ["82.5", 82.5],
-  ["29", 29],
-  ["201", 201],
+  ["null", null],
   ['"82"', "82"],
+  ["29", 29],
 ] as const) {
-  test(`link: waistCircumference ${label} → 400 and the message does not repeat it`, async () => {
+  test(`link: waistCircumference ${label} is ignored → 200, same upstream body, logged without its value`, async () => {
+    const expected = await bodyWithoutWaist();
+    logged = "";
     route = tenant({}).handler;
     const r = await link({ externalPatientId: "H-A", waistCircumference: value });
-    assert.equal(r.status, 400);
-    const text = await r.text();
-    assert.match(text, /integer from 30 to 200/);
-    assert.ok(!text.includes(String(value)), text);
-    assert.equal(up?.calls.length, 0, "nothing sent upstream");
-  });
-}
-
-for (const w of [30, 200]) {
-  test(`link: waistCircumference ${w} is accepted → waistApplied true`, async () => {
-    route = tenant({}).handler;
-    const r = await link({ externalPatientId: "H-A", waistCircumference: w });
     assert.equal(r.status, 200);
-    assert.deepEqual(await r.json(), { measurementId: "o-1", externalPatientId: "H-A", waistApplied: true });
+    assert.deepEqual(await r.json(), { measurementId: "o-1", externalPatientId: "H-A" });
+    const posted = up?.calls.filter((c) => c.method === "POST") ?? [];
+    assert.equal(posted.length, 1);
+    assert.equal(posted[0]?.raw, expected);
+    assert.match(logged, /link: waistCircumference ignored/);
+    assert.ok(!logged.includes(String(value)), logged);
   });
 }
 
-test("link without waistCircumference: reply has no waistApplied (as before)", async () => {
+test("link without waistCircumference: reply is {measurementId, externalPatientId}, nothing logged", async () => {
   route = tenant({}).handler;
   const r = await link({ externalPatientId: "H-A" });
   assert.deepEqual(await r.json(), { measurementId: "o-1", externalPatientId: "H-A" });
+  assert.equal(logged, "");
+});
+
+test("link: list says this patient and the fresh GET fails → 502 (0.1.2 returned 200)", async () => {
+  route = tenant({ listPatientId: "p-1", patientId: "p-1", onGet: () => reply(500, MARKER) }).handler;
+  const r = await link({ externalPatientId: "H-A" });
+  assert.equal(r.status, 502);
+  assert.ok(!(await r.text()).includes(MARKER));
+});
+
+test("link in ui mode with a waistCircumference: the usual ui refusal (501), not a waist error", async () => {
+  const ui = createApiServer(fakeSession("ui").s);
+  await new Promise<void>((ok) => ui.listen(0, "127.0.0.1", ok));
+  try {
+    const r = await fetch(`http://127.0.0.1:${(ui.address() as AddressInfo).port}/measurements/o-1/link`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ externalPatientId: "H-A", waistCircumference: 82 }),
+    });
+    assert.equal(r.status, 501);
+    const text = await r.text();
+    assert.match(text, /ui mode can only link the newest unlinked measurement/);
+    assert.ok(!/waist/i.test(text), text);
+  } finally {
+    ui.close();
+  }
 });
 
 test("link: an upstream error body is never echoed in the 502 or the log", async () => {
   const t = tenant({ onPost: () => reply(500, MARKER) });
   route = t.handler;
-  const r = await link({ externalPatientId: "H-A", waistCircumference: 82 });
+  const r = await link({ externalPatientId: "H-A" });
   assert.equal(r.status, 502);
   const text = await r.text();
   assert.ok(!text.includes(MARKER), text);
